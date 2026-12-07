@@ -1,5 +1,5 @@
 
-"""Data loading and preprocessing for FLamby Fed-Heart-Disease.
+"""Data loading and preprocessing for FLamby Fed-Heart-Disease. Also includes noise injection for training labels.
 
 Owner: JJ
 """
@@ -14,20 +14,78 @@ from flamby.datasets.fed_heart_disease import HeartDiseaseRaw
 CENTERS = [0, 1, 2, 3]
 
 
-def load_center(center, seed):
+def add_label_noise(y, noise_rate, seed=42):
+    """Randomly flip binary labels with probability noise_rate.
+
+    Args:
+        y: Original binary labels (NumPy array or Torch tensor).
+        noise_rate: Probability of flipping each label, between 0 and 1.
+        seed: Random seed for reproducibility.
+
+    Returns:
+        noisy_y: Noisy labels as a Torch tensor.
+        num_flipped: Number of labels that were flipped.
+    """
+    if not 0.0 <= noise_rate <= 1.0:
+        raise ValueError(
+            f"noise_rate must be between 0 and 1, got {noise_rate}"
+        )
+
+    # Convert labels to a NumPy array.
+    if isinstance(y, torch.Tensor):
+        y_np = y.detach().cpu().numpy().copy()
+    else:
+        y_np = np.asarray(y).copy()
+
+    # Generate reproducible random flips.
+    rng = np.random.default_rng(seed)
+    num_to_flip = int(round(noise_rate * len(y_np)))
+
+    flip_indices = rng.choice(
+        len(y_np),
+        size=num_to_flip,
+        replace=False
+    )
+
+    flip_mask = np.zeros(len(y_np), dtype=bool)
+    flip_mask[flip_indices] = True
+
+    # Flip binary labels: 0 -> 1 and 1 -> 0.
+    y_np[flip_mask] = 1 - y_np[flip_mask]
+
+    return torch.as_tensor(y_np, dtype=torch.float32), int(flip_mask.sum())
+
+
+def load_center(center, seed, noise_rate=0.0, noise_seed=None):
     """Return (train, val, test) for one hospital.
 
     Each of train, val and test is a tuple (X, y):
-      X: torch.float32 tensor, shape [n, 13], scaled with THIS hospital's train stats only
-      y: torch.float32 tensor, shape [n], values 0 or 1
+      X: torch.float32 tensor, shape [n, 13], scaled with THIS hospital's
+         training statistics only.
+      y: torch.float32 tensor, shape [n], values 0 or 1.
 
-    Center is one of 0, 1, 2, 3 corresponding to Cleveland, Hungary, Switzerland, Long Beach VA.
+    Args:
+        center: Hospital index (0, 1, 2, or 3).
+        seed: Random seed used for the train/validation split.
+        noise_rate: Probability of flipping training labels.
+                    Defaults to 0.0 (no noise).
+        noise_seed: Random seed for label noise. If None, uses seed.
 
     Validation is carved from FLamby's training split using 'seed'.
     FLamby's original test split is preserved.
+    Only training labels receive noise. Validation and test labels
+    remain unchanged.
     """
     if center not in CENTERS:
         raise ValueError(f"center must be one of {CENTERS}, got {center}")
+
+    if not 0.0 <= noise_rate <= 1.0:
+        raise ValueError(
+            f"noise_rate must be between 0 and 1, got {noise_rate}"
+        )
+
+    if noise_seed is None:
+        noise_seed = seed
 
     # Keep FLamby's preprocessing but perform our own normalization
     # after carving out validation.
@@ -87,6 +145,21 @@ def load_center(center, seed):
     X_train = (X_train - mean) / std
     X_val = (X_val - mean) / std
     X_test = (X_test - mean) / std
+
+    # Apply label noise ONLY to the training labels.
+    y_train, num_flipped = add_label_noise(
+        y_train,
+        noise_rate=noise_rate,
+        seed=noise_seed,
+    )
+
+    if noise_rate > 0:
+        actual_rate = num_flipped / len(y_train)
+        print(
+            f"Center {center}: "
+            f"{num_flipped}/{len(y_train)} labels flipped "
+            f"({actual_rate:.1%}, requested {noise_rate:.1%})"
+        )
 
     return (
         (X_train.to(torch.float32), y_train.to(torch.float32)),
